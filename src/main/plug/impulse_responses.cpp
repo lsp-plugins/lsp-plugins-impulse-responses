@@ -641,37 +641,32 @@ namespace lsp
                 if (af->pFile == NULL)
                     continue;
 
+                plug::path_t * const path   = af->pFile->buffer<plug::path_t>();
+                if (path == NULL)
+                    continue;
+
                 // Get path and check task state
-                if (af->pLoader->idle())
+                if ((path->pending()) && (af->pLoader->idle()))
                 {
-                    // Get path
-                    plug::path_t * const path   = af->pFile->buffer<plug::path_t>();
-                    if ((path != NULL) && (path->pending()))
+                    // Try to submit task
+                    if (pExecutor->submit(af->pLoader))
                     {
-                        // Try to submit task
-                        if (pExecutor->submit(af->pLoader))
-                        {
-                            lsp_trace("Successfully submitted load task for file %d", int(i));
-                            af->nStatus         = STATUS_LOADING;
-                            path->accept();
-                            ++changes;
-                        }
+                        lsp_trace("Successfully submitted load task for file %d", int(i));
+                        af->nStatus         = STATUS_LOADING;
+                        path->accept();
+                        ++changes;
                     }
                 }
 
-                if (af->pLoader->completed())
+                if ((path->accepted()) && (af->pLoader->completed()))
                 {
-                    plug::path_t * const path   = af->pFile->buffer<plug::path_t>();
-                    if ((path != NULL) && (path->accepted()))
-                    {
-                        // Update file status and set re-rendering flag
-                        af->nStatus         = af->pLoader->code();
-                        ++nReconfigReq;
 
-                        // Now we surely can commit changes and reset task state
-                        path->commit();
-                    }
+                    // Update file status and set re-rendering flag
+                    af->nStatus         = af->pLoader->code();
+                    ++nReconfigReq;
 
+                    // Now we surely can commit changes and reset task state
+                    path->commit();
                     af->pLoader->reset();
                     ++changes;
                 }
