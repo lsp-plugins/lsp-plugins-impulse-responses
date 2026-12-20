@@ -626,57 +626,62 @@ namespace lsp
             return false;
         }
 
-        void impulse_responses::process_loading_tasks()
+        size_t impulse_responses::process_loading_tasks()
         {
             // Do nothing with loading while configurator is active
             if (!sConfigurator.idle())
-                return;
+                return 0;
+
+            size_t changes  = 0;
 
             // Process each audio file
             for (size_t i=0; i<nChannels; ++i)
             {
-                af_descriptor_t *af     = &vFiles[i];
+                af_descriptor_t * const af  = &vFiles[i];
                 if (af->pFile == NULL)
                     continue;
 
+                plug::path_t * const path   = af->pFile->buffer<plug::path_t>();
+                if (path == NULL)
+                    continue;
+
                 // Get path and check task state
-                if (af->pLoader->idle())
+                if ((path->pending()) && (af->pLoader->idle()))
                 {
-                    // Get path
-                    plug::path_t *path      = af->pFile->buffer<plug::path_t>();
-                    if ((path != NULL) && (path->pending()))
+                    // Try to submit task
+                    if (pExecutor->submit(af->pLoader))
                     {
-                        // Try to submit task
-                        if (pExecutor->submit(af->pLoader))
-                        {
-                            lsp_trace("Successfully submitted load task for file %d", int(i));
-                            af->nStatus         = STATUS_LOADING;
-                            path->accept();
-                        }
+                        lsp_trace("Successfully submitted load task for file %d", int(i));
+                        af->nStatus         = STATUS_LOADING;
+                        path->accept();
+                        ++changes;
                     }
                 }
-                else if (af->pLoader->completed())
-                {
-                    plug::path_t *path = af->pFile->buffer<plug::path_t>();
-                    if ((path != NULL) && (path->accepted()))
-                    {
-                        // Update file status and set re-rendering flag
-                        af->nStatus         = af->pLoader->code();
-                        ++nReconfigReq;
 
-                        // Now we surely can commit changes and reset task state
-                        path->commit();
-                        af->pLoader->reset();
-                    }
+                if ((path->accepted()) && (af->pLoader->completed()))
+                {
+
+                    // Update file status and set re-rendering flag
+                    af->nStatus         = af->pLoader->code();
+                    ++nReconfigReq;
+
+                    // Now we surely can commit changes and reset task state
+                    path->commit();
+                    af->pLoader->reset();
+                    ++changes;
                 }
             } // for
+
+            return changes;
         }
 
-        void impulse_responses::process_configuration_tasks()
+        size_t impulse_responses::process_configuration_tasks()
         {
             // Do nothing if at least one loader is active
             if (has_active_loading_tasks())
-                return;
+                return 0;
+
+            size_t changes  = 0;
 
             // Check the status and look for a job
             if ((nReconfigReq != nReconfigResp) && (sConfigurator.idle()))
@@ -687,14 +692,16 @@ namespace lsp
                     // Clear render state and reconfiguration request
                     nReconfigResp   = nReconfigReq;
                     lsp_trace("Successfully submitted reconfiguration task");
+                    ++changes;
                 }
             }
-            else if (sConfigurator.completed())
+
+            if (sConfigurator.completed())
             {
                 // Update state for channels
                 for (size_t i=0; i<nChannels; ++i)
                 {
-                    channel_t *c        = &vChannels[i];
+                    channel_t * const c         = &vChannels[i];
 
                     // Commit new convolver
                     lsp::swap(c->pCurr, c->pSwap);
@@ -703,7 +710,7 @@ namespace lsp
                 // Bind processed samples to the sampler
                 for (size_t i=0; i<nChannels; ++i)
                 {
-                    af_descriptor_t *f  = &vFiles[i];
+                    af_descriptor_t * const f   = &vFiles[i];
                     for (size_t j=0; j<nChannels; ++j)
                         vChannels[j].sPlayer.bind(i, f->pProcessed);
                     f->pProcessed   = NULL;
@@ -712,13 +719,21 @@ namespace lsp
 
                 // Reset configurator task
                 sConfigurator.reset();
+                ++changes;
             }
+
+            return changes;
         }
 
-        void impulse_responses::process_gc_events()
+        size_t impulse_responses::process_gc_events()
         {
+            size_t changes = 0;
+
             if (sGCTask.completed())
+            {
                 sGCTask.reset();
+                ++changes;
+            }
 
             if (sGCTask.idle())
             {
@@ -730,8 +745,13 @@ namespace lsp
                             break;
                 }
                 if (pGCList != NULL)
-                    pExecutor->submit(&sGCTask);
+                {
+                    if (pExecutor->submit(&sGCTask))
+                        ++changes;
+                }
             }
+
+            return changes;
         }
 
         void impulse_responses::process_listen_events()
@@ -741,7 +761,7 @@ namespace lsp
 
             for (size_t i=0; i<nChannels; ++i)
             {
-                af_descriptor_t *f  = &vFiles[i];
+                af_descriptor_t * const f   = &vFiles[i];
 
                 // Need to start audio preview playback?
                 if (f->sListen.pending())
@@ -753,7 +773,7 @@ namespace lsp
                     {
                         for (size_t j=0; j<nChannels; ++j)
                         {
-                            channel_t *c = &vChannels[j];
+                            channel_t * const c     = &vChannels[j];
                             ps.set_channel(i, j % n_c);
                             ps.set_playback(0, 0, GAIN_AMP_0_DB);
 
@@ -769,7 +789,7 @@ namespace lsp
                 {
                     for (size_t j=0; j<nChannels; ++j)
                     {
-                        channel_t *c = &vChannels[j];
+                        channel_t * const c     = &vChannels[j];
                         c->vPlaybacks[i].cancel(fadeout, 0);
                     }
                     f->sStop.commit();
@@ -871,9 +891,16 @@ namespace lsp
 
         void impulse_responses::process(size_t samples)
         {
-            process_loading_tasks();
-            process_configuration_tasks();
-            process_gc_events();
+            size_t changes;
+            do
+            {
+                changes     = 0;
+
+                changes    += process_loading_tasks();
+                changes    += process_configuration_tasks();
+                changes    += process_gc_events();
+            } while (changes > 0);
+
             process_listen_events();
             perform_convolution(samples);
             output_parameters();
